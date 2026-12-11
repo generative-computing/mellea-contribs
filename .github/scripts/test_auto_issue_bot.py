@@ -8,7 +8,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from github import GithubException
 
 # Make the sibling module importable when pytest is invoked from the
 # repo root (``uv run pytest .github/scripts/test_auto_issue_bot.py``).
@@ -27,7 +26,6 @@ from auto_issue_bot import (  # noqa: E402
     apply_archival_timeline,
     record_failure,
     record_recovery,
-    _EMPTY_BLOB_SHA,
     _ensure_state_branch,
 )
 
@@ -290,23 +288,42 @@ def test_bot_state_json_round_trip() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def github_exception() -> Any:
+    """PyGithub's exception type, imported lazily like the bot module does."""
+    return pytest.importorskip("github").GithubException
+
+
 class _FakePyGithubRepo:
     """Stand-in for a PyGithub Repository covering _ensure_state_branch."""
 
-    def __init__(self, *, ref_exists: bool, seed_status: int | None = None) -> None:
+    def __init__(
+        self,
+        exc: Any,
+        *,
+        ref_exists: bool,
+        seed_status: int | None = None,
+        exists_after_seed_error: bool = True,
+    ) -> None:
+        self.exc = exc
         self.ref_exists = ref_exists
         self.seed_status = seed_status
-        self.tree: list[dict[str, str]] | None = None
+        self.exists_after_seed_error = exists_after_seed_error
+        self.tree: list[dict[str, Any]] | None = None
         self.commit_parents: list[str] | None = None
         self.created_ref: tuple[str, str] | None = None
 
     def get_git_ref(self, ref: str) -> Any:
         if self.ref_exists:
             return object()
-        raise GithubException(404, {"message": "Not Found"}, {})
+        raise self.exc(404, {"message": "Not Found"}, {})
 
-    def create_git_tree(self, tree: list[dict[str, str]]) -> Any:
-        self.tree = tree
+    def create_git_tree(self, tree: list[Any]) -> Any:
+        from github import InputGitTreeElement
+
+        # PyGithub asserts this; a plain dict fails before any API call.
+        assert all(isinstance(el, InputGitTreeElement) for el in tree), tree
+        self.tree = [el._identity for el in tree]
         return SimpleNamespace(sha="tree-sha")
 
     def create_git_commit(self, message: str, tree: Any, parents: list[str]) -> Any:
@@ -315,46 +332,59 @@ class _FakePyGithubRepo:
 
     def create_git_ref(self, ref: str, sha: str) -> None:
         if self.seed_status is not None:
-            raise GithubException(self.seed_status, {"message": "exists"}, {})
+            self.ref_exists = self.exists_after_seed_error
+            raise self.exc(self.seed_status, {"message": "Unprocessable"}, {})
         self.created_ref = (ref, sha)
 
 
-def test_ensure_state_branch_seeds_orphan_when_missing() -> None:
-    """A missing branch is seeded as an orphan commit holding only .gitkeep."""
-    repo = _FakePyGithubRepo(ref_exists=False)
+def test_ensure_state_branch_seeds_orphan_when_missing(github_exception: Any) -> None:
+    """A missing branch is seeded as an orphan commit holding an empty .gitkeep."""
+    repo = _FakePyGithubRepo(github_exception, ref_exists=False)
     _ensure_state_branch(repo, "bot-state/auto-issue-bot")
     assert repo.tree == [
-        {
-            "path": ".gitkeep",
-            "mode": "100644",
-            "type": "blob",
-            "sha": _EMPTY_BLOB_SHA,
-        }
+        {"path": ".gitkeep", "mode": "100644", "type": "blob", "content": ""}
     ]
     assert repo.commit_parents == []
     assert repo.created_ref == ("refs/heads/bot-state/auto-issue-bot", "seed-sha")
 
 
-def test_ensure_state_branch_is_noop_when_ref_exists() -> None:
+def test_ensure_state_branch_is_noop_when_ref_exists(github_exception: Any) -> None:
     """An existing branch is left untouched."""
-    repo = _FakePyGithubRepo(ref_exists=True)
+    repo = _FakePyGithubRepo(github_exception, ref_exists=True)
     _ensure_state_branch(repo, "bot-state/auto-issue-bot")
     assert repo.tree is None
     assert repo.created_ref is None
 
 
-def test_ensure_state_branch_tolerates_race_on_create() -> None:
-    """A concurrent leg seeding first shows up as 422, not an error."""
-    repo = _FakePyGithubRepo(ref_exists=False, seed_status=422)
+def test_ensure_state_branch_tolerates_race_on_create(github_exception: Any) -> None:
+    """A concurrent leg seeding first shows up as 422 with the ref now present."""
+    repo = _FakePyGithubRepo(github_exception, ref_exists=False, seed_status=422)
     _ensure_state_branch(repo, "bot-state/auto-issue-bot")
     assert repo.created_ref is None
 
 
-def test_ensure_state_branch_raises_other_errors() -> None:
-    """Non-404/422 failures (e.g. 403 permissions) surface to the caller."""
-    repo = _FakePyGithubRepo(ref_exists=True)
-    repo.get_git_ref = lambda ref: (_ for _ in ()).throw(  # type: ignore[assignment]
-        GithubException(403, {"message": "Forbidden"}, {})
+def test_ensure_state_branch_raises_422_when_ref_still_missing(
+    github_exception: Any,
+) -> None:
+    """A 422 that is not a race (e.g. an invalid ref name) surfaces."""
+    repo = _FakePyGithubRepo(
+        github_exception,
+        ref_exists=False,
+        seed_status=422,
+        exists_after_seed_error=False,
     )
-    with pytest.raises(GithubException):
+    with pytest.raises(github_exception) as excinfo:
+        _ensure_state_branch(repo, "bad..name")
+    assert excinfo.value.status == 422
+
+
+def test_ensure_state_branch_raises_other_errors(github_exception: Any) -> None:
+    """Non-404/422 failures (e.g. 403 permissions) surface to the caller."""
+    repo = _FakePyGithubRepo(github_exception, ref_exists=True)
+
+    def _forbidden(ref: str) -> Any:
+        raise github_exception(403, {"message": "Forbidden"}, {})
+
+    repo.get_git_ref = _forbidden  # type: ignore[method-assign]
+    with pytest.raises(github_exception):
         _ensure_state_branch(repo, "bot-state/auto-issue-bot")
