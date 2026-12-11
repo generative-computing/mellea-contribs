@@ -493,6 +493,47 @@ def _package_state_path(package: str) -> str:
     return f"{STATE_DIR_PATH}/{safe}.json"
 
 
+def _ensure_state_branch(repo: Any, branch: str) -> None:
+    """Create the bot-state branch if it does not exist yet.
+
+    The GitHub Contents API cannot create a branch, so the first state
+    write on a repository that was never seeded (e.g. a fork running
+    the scheduled smoke) fails with 404 "No commit found for the ref".
+    Seed it the way the original manual seed did: an orphan commit
+    holding only an empty ``.gitkeep``, so the branch shares no history
+    with the default branch. Concurrent smoke legs may race to seed it;
+    the loser's 422 is accepted only once the ref is confirmed to exist,
+    so other 422s (e.g. an invalid branch name) still raise.
+    """
+    from github import GithubException  # type: ignore[import-not-found]
+    from github import InputGitTreeElement  # type: ignore[import-not-found]
+
+    try:
+        repo.get_git_ref(f"heads/{branch}")
+        return
+    except GithubException as e:
+        if e.status != 404:
+            raise
+    # ``content`` rather than ``sha``: GitHub writes the blob itself, so
+    # the seed does not depend on the empty blob already being stored.
+    tree = repo.create_git_tree(
+        [InputGitTreeElement(".gitkeep", "100644", "blob", content="")]
+    )
+    commit = repo.create_git_commit(
+        "chore: seed auto-issue bot state branch", tree, []
+    )
+    try:
+        repo.create_git_ref(f"refs/heads/{branch}", commit.sha)
+    except GithubException as e:
+        if e.status != 422:
+            raise
+        try:
+            repo.get_git_ref(f"heads/{branch}")
+        except GithubException:
+            raise e from None
+        print(f"bot-state branch {branch} already seeded by a concurrent run")
+
+
 def _load_package_state(repo: Any, branch: str, package: str) -> BotState:
     """Fetch the per-package state file from the managed branch.
 
@@ -610,6 +651,9 @@ def _real_main(args: argparse.Namespace) -> int:  # pragma: no cover
             print(f"--package is required for {args.action}", file=sys.stderr)
             return 2
 
+        # Only record-* writes on a fresh repo; archival lists nothing
+        # and writes nothing until a package has been recorded.
+        _ensure_state_branch(repo, branch)
         state = _load_package_state(repo, branch, args.package)
 
         if args.action == "record-failure":
